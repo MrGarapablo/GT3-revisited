@@ -14,6 +14,8 @@ struct MenuLabels {
 
 inline MenuLabels menu_labels(const auto& feature) {
     if (feature.hook == Hook::EngineCurve) return {"Engine Curve", "Show on Engine Curve"};
+    if (feature.gtauto) return {"GT Auto hooks", "Allow GT Auto changes"};
+    if (feature.events) return {"Event hooks", "Allow event changes"};
     // (One switch covers both camera permissions: cuts between shots and a view's lens and eye.)
     const bool cameras = feature.director || feature.camera;
     if (feature.effects) {

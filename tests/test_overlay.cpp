@@ -1202,3 +1202,113 @@ TEST(overlay_contact_callback_scope) {
     m.host.draw(overlay::Hud{});
     CHECK(m.host.find("hud")->active && !m.host.find("outside")->active);
 }
+
+namespace {
+constexpr const char* events_ini = "[extension]\napi=2\ntype=hud\nevents=on\n";
+constexpr const char* gtauto_ini = "[extension]\napi=2\ntype=hud\ngtauto=on\n";
+bool has_tsukuba(std::string_view label) { return label == "tsukuba"; }
+} // namespace
+
+TEST(overlay_event_races_permission_and_scope) {
+    Mods m;
+    const char* source = R"(function on_events_load()
+        assert(not events.has_course("nowhere"))
+        if events.has_course("tsukuba") then events.add_race("am_sunday", {course="tsukuba", laps=3}) end
+        events.add_race("am_sunday", {course="mini"})
+    end)";
+    m.add("races", source, "[extension]\napi=2\ntype=hud\n");
+    m.add("ok", source, events_ini);
+    m.add("partial", R"(function on_events_load()
+        events.add_race("am_sunday", {course="mini"})
+        events.add_race("am_sunday", {course="mini", laps=100})
+    end)", events_ini);
+    m.add("many", "function on_events_load() for i=1,33 do events.add_race('am_sunday', {course='mini'}) end end", events_ini);
+    m.add("missing", "function on_hud(f) end", events_ini);
+    m.add("outside", "function on_events_load() end function on_hud(f) events.add_race('am_sunday', {course='mini'}) end", events_ini);
+    m.load();
+    CHECK(!overlay::manifest(IniDocument::parse("[extension]\napi=2\ntype=hud\nevents=yes")).error.empty());
+    CHECK(std::string_view(overlay::menu_labels(*m.host.find("ok")).action) == "Allow event changes");
+    CHECK(!m.host.events_active() && m.host.collect_event_races(has_tsukuba).empty()); // (nothing before the player's approval)
+    for (const auto* id : {"ok", "partial", "many", "missing", "outside"}) m.allow(id);
+    CHECK(m.host.events_active());
+    const auto races = m.host.collect_event_races(has_tsukuba);
+    CHECK(races.size() == 2); // (a script that fails adds none of its races)
+    if (races.size() == 2) {
+        CHECK(races[0].mod == "ok" && races[0].series == "am_sunday" && races[0].course == "tsukuba" && races[0].laps == 3);
+        CHECK(races[1].course == "mini" && races[1].laps == 0);
+    }
+    for (const auto* id : {"partial", "many", "missing"}) CHECK(!m.host.find(id)->active);
+    CHECK(m.host.collect_event_races(has_tsukuba).size() == 2); // (the same again)
+    auto& session = net::online();
+    if (session.host(0, "Host", "test", 0)) {
+        CHECK(!m.host.events_active() && m.host.collect_event_races(has_tsukuba).empty());
+        session.close();
+    }
+    m.host.observe({});
+    m.host.draw(overlay::Hud{});
+    CHECK(m.host.find("ok")->active && !m.host.find("outside")->active);
+}
+
+TEST(overlay_gtauto_items_and_requests) {
+    Mods m;
+    const char* source = R"(
+        function on_gtauto_items() return {{id="work", label="Work", tooltip="Tip"}} end
+        function on_gtauto_select(id, g)
+            assert(id == "work" and g.car == "road" and g.car_name == "Road Car" and g.credits == 500)
+            assert(not g.has_car("nowhere"))
+            if not g.has_car("race") then return {message="No"} end
+            return {confirm="Sure?", replace_car="race", cost=400, paint=2, done_message="Done"}
+        end)";
+    m.add("shop", source, gtauto_ini);
+    m.add("unnamed", "function on_gtauto_items() return {{id='x', label='X'}, {id='y'}} end function on_gtauto_select() end", gtauto_ini);
+    m.add("costly", R"(function on_gtauto_items() return nil end
+        function on_gtauto_select() return {confirm="Sure?", replace_car="race", cost=-1} end)", gtauto_ini);
+    m.add("missing", "function on_gtauto_items() end", gtauto_ini);
+    m.load();
+    CHECK(!overlay::manifest(IniDocument::parse("[extension]\napi=2\ntype=hud\ngtauto=yes")).error.empty());
+    CHECK(std::string_view(overlay::menu_labels(*m.host.find("shop")).action) == "Allow GT Auto changes");
+    CHECK(!m.host.gtauto_active() && m.host.collect_gtauto_items().empty());
+    for (const auto* id : {"shop", "unnamed", "costly", "missing"}) m.allow(id);
+    const auto items = m.host.collect_gtauto_items();
+    CHECK(items.size() == 1 && items[0].mod == "shop" && items[0].id == "work" && items[0].label == "Work" && items[0].tooltip == "Tip");
+    CHECK(!m.host.find("unnamed")->active && !m.host.find("missing")->active);
+    auto select = [&](const char* mod, bool there) {
+        return m.host.select_gtauto_item(mod, "work", "road", "Road Car", 500, [there](std::string_view car) { return there && car == "race"; });
+    };
+    CHECK(select("shop", false).message == "No" && select("shop", false).replace_car.empty());
+    const auto action = select("shop", true);
+    CHECK(action.confirm == "Sure?" && action.replace_car == "race" && action.cost == 400 && action.paint == 2 && action.done_message == "Done");
+    // A request out of range is dropped whole, and stops the script.
+    const auto bad = select("costly", true);
+    CHECK(bad.confirm.empty() && bad.replace_car.empty() && !m.host.find("costly")->active);
+    auto& session = net::online();
+    if (session.host(0, "Host", "test", 0)) {
+        CHECK(!m.host.gtauto_active() && m.host.collect_gtauto_items().empty() && select("shop", true).replace_car.empty());
+        session.close();
+    }
+}
+
+TEST(overlay_event_and_gtauto_examples) {
+    Game app("gt4r");
+    Mods m;
+    for (const auto* id : {"extra_sunday_race", "racing_modification"})
+        std::filesystem::copy(std::filesystem::path(GT3R_SOURCE_DIR) / "examples/mods" / id, m.root / id,
+                              std::filesystem::copy_options::recursive);
+    m.load();
+    m.allow("extra_sunday_race");
+    m.allow("racing_modification");
+    const auto races = m.host.collect_event_races(has_tsukuba);
+    CHECK(races.size() == 1 && races[0].series == "am_sunday" && races[0].course == "tsukuba" && races[0].laps == 3);
+    CHECK(m.host.collect_event_races([](std::string_view) { return false; }).empty());
+    const auto items = m.host.collect_gtauto_items();
+    CHECK(items.size() == 1 && m.host.find_image("racing_modification", items[0].icon));
+    auto select = [&](const char* car, s64 credits, bool there) {
+        return m.host.select_gtauto_item("racing_modification", items[0].id, car, car, credits, [there](std::string_view) { return there; });
+    };
+    CHECK(select("s2000_e_99", 200'000, true).replace_car == "s2000_lm_race_00");
+    CHECK(select("s2000_e_99", 199'999, true).replace_car.empty());
+    CHECK(select("s2000_e_99", 200'000, false).replace_car.empty());
+    CHECK(select("civic_sir2_92", 200'000, true).replace_car.empty());
+    CHECK(m.host.find_image("racing_modification", select("nsx_r_02", 400'000, true).title));
+    CHECK(m.host.find("extra_sunday_race")->active && m.host.find("racing_modification")->active);
+}

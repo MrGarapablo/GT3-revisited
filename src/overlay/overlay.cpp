@@ -59,7 +59,8 @@ u64 thread_cpu_ns() {
 }
 
 // The registry keys of a state's callbacks, and of the tables on_camera is given each time.
-const char kMainCallback = 0, kCameraCallback = 0, kCameraTables = 0, kContactCallback = 0;
+const char kMainCallback = 0, kCameraCallback = 0, kCameraTables = 0, kContactCallback = 0, kEventsCallback = 0,
+           kGtAutoItemsCallback = 0, kGtAutoSelectCallback = 0;
 enum CameraTable { kViewTable = 1, kAccelTable, kBoxTable, kWheelsTable, kWheelTable }; // (kWheelTable .. + 3)
 
 // One picture as on_camera sees it: Camera plus what the host works out from it.
@@ -88,6 +89,17 @@ struct Vm {
     std::vector<Emission>* emissions = nullptr;
     const Contact* contact = nullptr;
     int remaining = 0;
+    std::vector<EventRaceAddition>* event_races = nullptr;
+    const std::function<bool(std::string_view)>* has_course = nullptr;
+    int event_remaining = 0;
+    std::vector<GtAutoItem>* gtauto_items = nullptr;
+    struct GtAutoQuery {
+        std::string_view item_id, car_label, car_name;
+        s64 credits = 0;
+        const std::function<bool(std::string_view)>* has_car = nullptr;
+        GtAutoAction* out = nullptr;
+    };
+    const GtAutoQuery* gtauto_query = nullptr;
     const RaceFeed* feed = nullptr;
     unsigned hidden = 0;
     Cut cut;
@@ -431,6 +443,57 @@ struct Vm {
         lua_pushboolean(l, ok);
         return 1;
     }
+    static int has_car_fn(lua_State* l) {
+        auto& vm = get(l);
+        if (!vm.gtauto_query || !vm.gtauto_query->has_car) return luaL_error(l, "has_car outside on_gtauto_select");
+        size_t len;
+        const char* s = luaL_checklstring(l, 1, &len);
+        lua_pushboolean(l, len > 0 && len <= 64 && (*vm.gtauto_query->has_car)(std::string_view(s, len)));
+        return 1;
+    }
+    // A table's optional text into `out`, which the caller owns (a Lua error jumps out of here without destructors).
+    static void text_field(lua_State* l, int idx, const char* key, size_t max_len, std::string& out) {
+        lua_getfield(l, idx, key);
+        if (!lua_isnil(l, -1)) {
+            size_t len;
+            const char* s = luaL_checklstring(l, -1, &len);
+            if (len > max_len) luaL_error(l, "field '%s' too long", key);
+            out.assign(s, len);
+        }
+        lua_pop(l, 1);
+    }
+    static int has_course_fn(lua_State* l) {
+        auto& vm = get(l);
+        if (!vm.event_races || !vm.has_course) return luaL_error(l, "events.has_course outside on_events_load");
+        size_t len;
+        const char* s = luaL_checklstring(l, 1, &len);
+        lua_pushboolean(l, len > 0 && len <= 64 && (*vm.has_course)(std::string_view(s, len)));
+        return 1;
+    }
+    static int add_race_fn(lua_State* l) {
+        auto& vm = get(l);
+        if (!vm.event_races) return luaL_error(l, "events.add_race outside on_events_load");
+        if (vm.event_remaining <= 0) return luaL_error(l, "too many event races added");
+        size_t slen;
+        const char* series = luaL_checklstring(l, 1, &slen);
+        if (slen == 0 || slen > 48) return luaL_argerror(l, 1, "invalid series code");
+        luaL_checktype(l, 2, LUA_TTABLE);
+        int laps = 0;
+        lua_getfield(l, 2, "laps");
+        if (!lua_isnil(l, -1)) {
+            const auto n = luaL_checkinteger(l, -1);
+            if (n < 1 || n > 99) return luaL_argerror(l, 2, "laps out of range (1..99)");
+            laps = int(n);
+        }
+        lua_getfield(l, 2, "course");
+        size_t clen;
+        const char* course = luaL_checklstring(l, -1, &clen); // (left on the stack: its text stays while it is copied)
+        if (clen == 0 || clen > 64) return luaL_argerror(l, 2, "invalid course label");
+        vm.event_races->push_back({vm.mod.id, std::string(series, slen), std::string(course, clen), laps});
+        --vm.event_remaining;
+        lua_pushboolean(l, true);
+        return 1;
+    }
 
     static void vehicle(lua_State* l, const Vehicle& v) {
         lua_createtable(l, 0, 7);
@@ -598,6 +661,14 @@ struct Vm {
             lua_setfield(l, -2, "emit");
             lua_setglobal(l, "effects");
         }
+        if (mod.events) {
+            lua_newtable(l);
+            lua_pushcfunction(l, has_course_fn);
+            lua_setfield(l, -2, "has_course");
+            lua_pushcfunction(l, add_race_fn);
+            lua_setfield(l, -2, "add_race");
+            lua_setglobal(l, "events");
+        }
         lua_newtable(l);
         const char* names[] = {"line", "rect", "circle", "text", "sprite", "image"};
         for (int i = 0; i < (mod.broadcast ? 6 : 5); ++i) {
@@ -627,11 +698,25 @@ struct Vm {
         if (luaL_loadbufferx(l, reinterpret_cast<const char*>(mod.source.data()), mod.source.size(), "@overlay", "t") != LUA_OK)
             return lua_error(l);
         lua_call(l, 0, 0);
-        // Camera and effects mods may also draw with on_hud.
+        // Camera, effects, events and gtauto mods may also draw with on_hud.
         const char* callback = mod.hook == Hook::Hud ? "on_hud" : "on_engine_curve";
         lua_getglobal(l, callback);
-        if (!lua_isfunction(l, -1) && !mod.camera && !mod.effects) return luaL_error(l, "expected function %s", callback);
+        if (!lua_isfunction(l, -1) && !mod.camera && !mod.effects && !mod.events && !mod.gtauto)
+            return luaL_error(l, "expected function %s", callback);
         lua_rawsetp(l, LUA_REGISTRYINDEX, &kMainCallback);
+        if (mod.events) {
+            lua_getglobal(l, "on_events_load");
+            if (!lua_isfunction(l, -1)) return luaL_error(l, "expected function on_events_load");
+            lua_rawsetp(l, LUA_REGISTRYINDEX, &kEventsCallback);
+        }
+        if (mod.gtauto) {
+            lua_getglobal(l, "on_gtauto_items");
+            if (!lua_isfunction(l, -1)) return luaL_error(l, "expected function on_gtauto_items");
+            lua_rawsetp(l, LUA_REGISTRYINDEX, &kGtAutoItemsCallback);
+            lua_getglobal(l, "on_gtauto_select");
+            if (!lua_isfunction(l, -1)) return luaL_error(l, "expected function on_gtauto_select");
+            lua_rawsetp(l, LUA_REGISTRYINDEX, &kGtAutoSelectCallback);
+        }
         if (mod.effects) {
             lua_getglobal(l, "on_contact");
             if (!lua_isfunction(l, -1)) return luaL_error(l, "expected function on_contact");
@@ -654,6 +739,68 @@ struct Vm {
 
     static int invoke(lua_State* l) {
         auto& vm = get(l);
+        if (vm.gtauto_items) {
+            lua_rawgetp(l, LUA_REGISTRYINDEX, &kGtAutoItemsCallback);
+            lua_call(l, 0, 1);
+            if (lua_isnil(l, -1)) return 0;
+            if (!lua_istable(l, -1)) return luaL_error(l, "on_gtauto_items must return a table or nil");
+            const lua_Integer n = luaL_len(l, -1);
+            for (lua_Integer i = 1; i <= n && i <= 8; ++i) {
+                lua_rawgeti(l, -1, i);
+                if (!lua_istable(l, -1)) return luaL_error(l, "gtauto item must be a table");
+                GtAutoItem& item = vm.gtauto_items->emplace_back();
+                item.mod = vm.mod.id;
+                text_field(l, -1, "id", 48, item.id);
+                text_field(l, -1, "label", 64, item.label);
+                text_field(l, -1, "tooltip", 160, item.tooltip);
+                text_field(l, -1, "icon", 48, item.icon);
+                if (item.id.empty() || item.label.empty()) return luaL_error(l, "gtauto item needs id and label");
+                lua_pop(l, 1);
+            }
+            return 0;
+        }
+        if (vm.gtauto_query) {
+            const GtAutoQuery& q = *vm.gtauto_query;
+            lua_rawgetp(l, LUA_REGISTRYINDEX, &kGtAutoSelectCallback);
+            lua_pushlstring(l, q.item_id.data(), q.item_id.size());
+            lua_createtable(l, 0, 4);
+            string(l, "car", q.car_label);
+            string(l, "car_name", q.car_name);
+            lua_pushinteger(l, lua_Integer(q.credits));
+            lua_setfield(l, -2, "credits");
+            lua_pushcfunction(l, has_car_fn);
+            lua_setfield(l, -2, "has_car");
+            lua_call(l, 2, 1);
+            if (lua_isnil(l, -1)) return 0;
+            if (!lua_istable(l, -1)) return luaL_error(l, "on_gtauto_select must return a table or nil");
+            GtAutoAction& a = *q.out;
+            text_field(l, -1, "message", 256, a.message);
+            text_field(l, -1, "confirm", 256, a.confirm);
+            text_field(l, -1, "replace_car", 64, a.replace_car);
+            text_field(l, -1, "done_message", 256, a.done_message);
+            text_field(l, -1, "working_message", 160, a.working_message);
+            text_field(l, -1, "title", 48, a.title);
+            lua_getfield(l, -1, "cost");
+            if (!lua_isnil(l, -1)) {
+                const auto c = luaL_checkinteger(l, -1);
+                if (c < 0 || c > 100'000'000) return luaL_error(l, "cost out of range");
+                a.cost = s64(c);
+            }
+            lua_pop(l, 1);
+            lua_getfield(l, -1, "paint");
+            if (!lua_isnil(l, -1)) {
+                const auto p = luaL_checkinteger(l, -1);
+                if (p < 0 || p > 255) return luaL_error(l, "paint out of range");
+                a.paint = int(p);
+            }
+            lua_pop(l, 1);
+            return 0;
+        }
+        if (vm.event_races) {
+            lua_rawgetp(l, LUA_REGISTRYINDEX, &kEventsCallback);
+            lua_call(l, 0, 0);
+            return 0;
+        }
         if (!vm.contacts.empty()) {
             for (const Contact& c : vm.contacts) {
                 lua_rawgetp(l, LUA_REGISTRYINDEX, &kContactCallback);
@@ -771,6 +918,8 @@ void Host::reload(const Vfs* vfs, const IniDocument& config, std::string_view di
         e.results = m.overlay->results;
         e.camera = m.overlay->camera;
         e.effects = m.overlay->effects;
+        e.events = m.overlay->events;
+        e.gtauto = m.overlay->gtauto;
         e.error = m.overlay->error;
         if (!e.error.empty()) continue;
         const auto file = File::open(m.root + "/" + m.overlay->script);
@@ -790,7 +939,8 @@ void Host::reload(const Vfs* vfs, const IniDocument& config, std::string_view di
         if (e.broadcast) {
             // (A camera mod's key differs, so its approval never carries over from a script without it.)
             const std::string key = std::string("hud2:") + (e.director ? "1" : "0") + (e.results ? "1:" : "0:") +
-                                    (e.camera ? "camera:" : "") + (e.effects ? "effects:" : "") + e.digest;
+                                    (e.camera ? "camera:" : "") + (e.effects ? "effects:" : "") + (e.events ? "events:" : "") +
+                                    (e.gtauto ? "gtauto:" : "") + e.digest;
             e.digest = sha256_hex({reinterpret_cast<const u8*>(key.data()), key.size()});
         }
         e.section = section_for(key, m.id);
@@ -866,6 +1016,113 @@ bool Host::camera_active() const {
 bool Host::effects_active() const {
     return access(Hook::Hud, false) == net::HudPolicy::Full &&
            std::any_of(mods_.begin(), mods_.end(), [](const auto& m) { return m->effects && m->active; });
+}
+
+bool Host::events_active() const {
+    return access(Hook::Hud, false) == net::HudPolicy::Full &&
+           std::any_of(mods_.begin(), mods_.end(), [](const auto& m) { return m->events && m->active; });
+}
+
+std::vector<EventRaceAddition> Host::collect_event_races(const std::function<bool(std::string_view)>& has_course) {
+    std::vector<EventRaceAddition> out;
+    if (!events_active()) return out;
+    for (auto& e : mods_) {
+        if (!e->events || !e->active) continue;
+        if (!e->vm) {
+            LOG_INFO("Starting Lua overlay '%s' (%.12s)", e->id.c_str(), e->digest.c_str());
+            e->vm = std::make_unique<Vm>(*e, commands_);
+        }
+        const auto start = commands_.size(), before = out.size();
+        Vm& vm = *e->vm;
+        vm.feed = nullptr;
+        vm.event_races = &out;
+        vm.has_course = &has_course;
+        vm.event_remaining = 32;
+        e->error = vm.call(nullptr, nullptr);
+        vm.event_races = nullptr;
+        vm.has_course = nullptr;
+        commands_.resize(start);
+        if (!e->error.empty()) {
+            out.resize(before);
+            e->active = false;
+            e->stopped = true;
+            e->vm.reset();
+            LOG_WARN("Overlay %s stopped: %s", e->id.c_str(), e->error.c_str());
+        }
+    }
+    return out;
+}
+
+bool Host::gtauto_active() const {
+    return access(Hook::Hud, false) == net::HudPolicy::Full &&
+           std::any_of(mods_.begin(), mods_.end(), [](const auto& m) { return m->gtauto && m->active; });
+}
+
+std::vector<GtAutoItem> Host::collect_gtauto_items() {
+    std::vector<GtAutoItem> out;
+    if (!gtauto_active()) return out;
+    for (auto& e : mods_) {
+        if (!e->gtauto || !e->active) continue;
+        if (!e->vm) {
+            LOG_INFO("Starting Lua overlay '%s' (%.12s)", e->id.c_str(), e->digest.c_str());
+            e->vm = std::make_unique<Vm>(*e, commands_);
+        }
+        const auto start = commands_.size(), before = out.size();
+        Vm& vm = *e->vm;
+        vm.feed = nullptr;
+        vm.gtauto_items = &out;
+        e->error = vm.call(nullptr, nullptr);
+        vm.gtauto_items = nullptr;
+        commands_.resize(start);
+        if (!e->error.empty()) {
+            out.resize(before);
+            e->active = false;
+            e->stopped = true;
+            e->vm.reset();
+            LOG_WARN("Overlay %s stopped: %s", e->id.c_str(), e->error.c_str());
+        }
+    }
+    return out;
+}
+
+GtAutoAction Host::select_gtauto_item(std::string_view mod_id, std::string_view item_id, std::string_view car_label,
+                                      std::string_view car_name, s64 credits,
+                                      const std::function<bool(std::string_view)>& has_car) {
+    GtAutoAction out;
+    if (!gtauto_active()) return out;
+    for (auto& e : mods_) {
+        if (!e->gtauto || !e->active || e->id != mod_id) continue;
+        if (!e->vm) {
+            LOG_INFO("Starting Lua overlay '%s' (%.12s)", e->id.c_str(), e->digest.c_str());
+            e->vm = std::make_unique<Vm>(*e, commands_);
+        }
+        const auto start = commands_.size();
+        Vm& vm = *e->vm;
+        Vm::GtAutoQuery q{item_id, car_label, car_name, credits, &has_car, &out};
+        vm.feed = nullptr;
+        vm.gtauto_query = &q;
+        e->error = vm.call(nullptr, nullptr);
+        vm.gtauto_query = nullptr;
+        commands_.resize(start);
+        if (!e->error.empty()) {
+            out = {};
+            e->active = false;
+            e->stopped = true;
+            e->vm.reset();
+            LOG_WARN("Overlay %s stopped: %s", e->id.c_str(), e->error.c_str());
+        }
+        break;
+    }
+    return out;
+}
+
+std::shared_ptr<const PngImage> Host::find_image(std::string_view mod_id, std::string_view image_name) const {
+    for (const auto& e : mods_) {
+        if (e->id != mod_id) continue;
+        if (const auto it = e->images.find(image_name); it != e->images.end()) return it->second;
+        break;
+    }
+    return nullptr;
 }
 
 std::span<const Emission> Host::contacts(std::span<const Contact> step) {

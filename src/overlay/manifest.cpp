@@ -35,13 +35,18 @@ Manifest manifest(const IniDocument& ini) {
         const auto results = ini.get("extension", "results").value_or("off");
         const auto camera = ini.get("extension", "camera").value_or("off");
         const auto effects = ini.get("extension", "effects").value_or("off");
+        const auto events = ini.get("extension", "events").value_or("off");
+        const auto gtauto = ini.get("extension", "gtauto").value_or("off");
         if ((director != "on" && director != "off") || (results != "on" && results != "off") ||
-            (camera != "on" && camera != "off") || (effects != "on" && effects != "off"))
-            return fail("Use on or off for director, camera, effects and results.");
+            (camera != "on" && camera != "off") || (effects != "on" && effects != "off") ||
+            (events != "on" && events != "off") || (gtauto != "on" && gtauto != "off"))
+            return fail("Use on or off for director, camera, effects, events, gtauto and results.");
         m.director = director == "on";
         m.results = results == "on";
         m.camera = camera == "on";
         m.effects = effects == "on";
+        m.events = events == "on";
+        m.gtauto = gtauto == "on";
         if (const auto* images = ini.find("images")) {
             for (const auto& [name, file] : images->entries) {
                 if (m.images.size() >= 16 || !identifier(name) || !file.ends_with(".png") ||
@@ -64,6 +69,8 @@ Manifest manifest(const IniDocument& ini) {
 
 const char* Extension::permissions() const {
     if (hook == Hook::EngineCurve) return "Adds details to the power and torque graph.";
+    if (gtauto) return "Can add options to GT Auto and spend credits or change your active car offline.";
+    if (events) return "Can add races to existing events offline.";
     if (effects) {
         if ((camera || director) && results) return "Can add effects, change cameras and replace your saved race report offline.";
         if (camera || director) return "Can add effects and change cameras offline.";

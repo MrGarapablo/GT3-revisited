@@ -8,6 +8,7 @@
 #include "render/math3d.h"
 
 #include <array>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -25,7 +26,7 @@ namespace overlay {
 enum class Hook { Hud, EngineCurve };
 
 struct Manifest {
-    bool broadcast = false, director = false, results = false, camera = false, effects = false;
+    bool broadcast = false, director = false, results = false, camera = false, effects = false, events = false, gtauto = false;
     std::map<std::string, std::string> images;
     Hook hook = Hook::Hud;
     std::string script, error;
@@ -114,6 +115,32 @@ struct Emission {
     int count = 0; // sparks
 };
 
+struct EventRaceAddition {
+    std::string mod;
+    std::string series;
+    std::string course;
+    int laps = 0; // 0 = inherit from base race
+};
+
+struct GtAutoItem {
+    std::string mod;
+    std::string id;
+    std::string label;
+    std::string tooltip;
+    std::string icon;
+};
+
+struct GtAutoAction {
+    std::string message;
+    std::string confirm;
+    std::string replace_car;
+    std::string done_message;
+    std::string working_message; // the help line while the workshop scene plays
+    std::string title;           // one of the mod's images: the scene's title
+    s64 cost = 0;
+    int paint = 0;
+};
+
 struct Command {
     enum Kind { Line, Rect, Circle, Text, Sprite, Image } kind;
     float x, y, w, h, angle; // line: w,h are the endpoint, angle is the stroke width
@@ -126,7 +153,7 @@ struct Extension {
     std::string id, section, digest, error;
     Hook hook = Hook::Hud;
     bool approved = false, active = false;
-    bool broadcast = false, director = false, results = false, camera = false, effects = false;
+    bool broadcast = false, director = false, results = false, camera = false, effects = false, events = false, gtauto = false;
     std::map<std::string, std::shared_ptr<const PngImage>, std::less<>> images;
     const char* permissions() const;
     std::vector<ModSetting> settings;
@@ -154,6 +181,16 @@ public:
     // Offline only. Submit the whole step together so callbacks share a resource budget.
     bool effects_active() const;
     std::span<const Emission> contacts(std::span<const Contact> step);
+    // Offline only. Ask approved event-hook mods for races to append to existing single-race events.
+    bool events_active() const;
+    std::vector<EventRaceAddition> collect_event_races(const std::function<bool(std::string_view)>& has_course);
+    // Offline only. Ask approved GT Auto mods for extra buttons and handle their activation.
+    bool gtauto_active() const;
+    std::vector<GtAutoItem> collect_gtauto_items();
+    GtAutoAction select_gtauto_item(std::string_view mod_id, std::string_view item_id, std::string_view car_label,
+                                    std::string_view car_name, s64 credits,
+                                    const std::function<bool(std::string_view)>& has_car);
+    std::shared_ptr<const PngImage> find_image(std::string_view mod_id, std::string_view image_name) const;
     void begin_race(std::string_view data_dir = {});
     void observe(Race sample);
     unsigned hidden() const { return hidden_; }

@@ -13,6 +13,8 @@ Copy a folder from [examples/mods](../examples/mods) into the game's `mods` dire
 - [Sense of Speed](../examples/mods/sense_of_speed) widens the driving views as the car speeds up. The design is Akbarlosers'.
 - [Car Framing](../examples/mods/car_framing) widens trackside replay shots just enough to keep the whole car in view. The design is Alexun78's.
 - [Collision Sparks](../examples/mods/collision_sparks) adds sparks when GT4 cars hit hard or scrape against other cars or walls.
+- [Extra Sunday Race](../examples/mods/extra_sunday_race) adds a race to GT4's Sunday Cup.
+- [Racing Modification](../examples/mods/racing_modification) adds an option to GT4's GT Auto that turns some road cars into their racing versions.
 - [Race Report](../examples/mods/race_report) exports the last offline result.
 - [Lap Delta](../examples/mods/lap_delta) estimates a live gap from sampled lap progress. It needs a full uninterrupted lap in this run before it can compare times.
 - [Engine Curve Peaks](../examples/mods/engine_peaks) labels the highest plotted power and torque samples in each vehicle database and on GT4's enlarged Engine Curve graph. The catalog may quote a different RPM.
@@ -31,11 +33,13 @@ Turn on the named permission switch and choose **Save changes**. You can also op
 | Race Director, Sense of Speed, Car Framing | Allow camera changes |
 | Race Report | Save race results |
 | Collision Sparks (GT4) | Allow particle effects |
+| Extra Sunday Race (GT4) | Allow event changes |
+| Racing Modification (GT4) | Allow GT Auto changes |
 | A mod that requests camera changes and reports | Allow camera changes and save results |
 
 A mod with other content, such as cars or events, has a separate **Enable** or **Status** control. You can use that content while leaving the optional feature off. Turning off the whole pack stops both.
 
-Approval belongs to this disc, folder and script contents. Changing the script, moving to API 2 or changing the director, camera, effects or results permissions requires fresh approval. Reopen the game after editing files.
+Approval belongs to this disc, folder and script contents. Changing the script, moving to API 2 or changing the director, camera, effects, events, gtauto or results permissions requires fresh approval. Reopen the game after editing files.
 
 If a script fails, the game discards its drawing for that frame, stops that script and reports the error on the mod's page and in the log. Other overlays can keep drawing. The error stays visible when the game rescans your mods. Toggle the script off and on to retry it, or restart the game. For a display issue, first try disabling the mod. Report issues with a specific script to its author. For an engine issue include the game version, disc, log and a minimal example.
 
@@ -49,7 +53,7 @@ The host sets **Race display mods** under **Race rules** in the lobby. Everyone 
 | **Player only** | The player's instruments, race position, timing and lap progress. Shift Gauge and Lap Delta work. The opponents table is empty. API 2 returns only the local entry with ID 1, without gaps, passing events or other entry IDs. |
 | **Full** | Opponent data, running order, telemetry and events. Proximity Radar and TV Timing can use the full field. |
 
-A room grants access to data. It never distributes or enables scripts. Each player still installs and approves their own mods. The policy applies to all Lua HUD scripts, independent of car or bike rules. It stays fixed for the race and access ends if the connection is lost. The game keeps menu overlays off while connected. Even Full keeps camera direction, camera lens changes, contact effects, results export and event rules disabled online.
+A room grants access to data. It never distributes or enables scripts. Each player still installs and approves their own mods. The policy applies to all Lua HUD scripts, independent of car or bike rules. It stays fixed for the race and access ends if the connection is lost. The game keeps menu overlays off while connected. Even Full keeps camera direction, camera lens changes, contact effects, added races, GT Auto options, results export and event rules disabled online.
 
 This rule governs the shared overlay API. It cannot control a separate radar built into a custom game client.
 
@@ -334,6 +338,55 @@ Only `on_contact` can call `effects.emit`. The supported effect is `"sparks"`. I
 ±500 m/s respectively. Each step offers up to 64 contacts and accepts up to 32 particles per mod. A script error discards
 that mod's requests for the step. Extra sparks share a separate 128-particle pool. When it fills up, new sparks are skipped. Stock sparks,
 leaves, physics and photo film data are unchanged.
+
+### Added races (GT4, experimental)
+
+Use API 2, `type = hud` and `events = on` in `[extension]`. Define `on_events_load()`. GT4 calls it offline whenever the
+menus read their event list. The HUD callback is optional.
+
+| Call | Effect |
+| --- | --- |
+| `events.has_course(label)` | True when the disc or an enabled mod has that course. |
+| `events.add_race(series, {course = label, laps = n})` | Asks for one more race in an existing event of single races, such as `am_sunday`. `laps` is 1 to 99 and defaults to those of the event's first race. |
+
+```lua
+function on_events_load()
+    if events.has_course("tsukuba") then
+        events.add_race("am_sunday", {course = "tsukuba", laps = 3})
+    end
+end
+```
+
+The new race copies the event's first one, with its entry rules, opponents and prizes, and goes after the last. The disc's own
+races stay as they are. Each mod can add up to 32. An unknown event or course is skipped with a warning in the log. A script
+error discards all of that mod's races. Custom campaigns ignore them.
+
+Results are saved under the race's number in the event. That number depends on which mods add races and in what order, so a
+result can move to another race when those mods change.
+
+### GT Auto options (GT4, experimental)
+
+Use API 2, `type = hud` and `gtauto = on` in `[extension]`. Define both functions below. They run offline in Gran Turismo
+mode, outside custom campaigns.
+
+`on_gtauto_items()` returns a list of up to eight buttons for GT Auto's page. Each has an `id`, a `label`, and optionally a
+`tooltip` and an `icon`, the name of one of the mod's `[images]`.
+
+`on_gtauto_select(id, garage)` runs when the player presses one. `garage` has the current car's label in `car`, its name in
+`car_name`, the player's `credits`, and `has_car(label)`, which tells whether a car exists. Return nil to do nothing, a table
+with a `message` to show, or a request to replace the current car:
+
+| Field | Meaning |
+| --- | --- |
+| `confirm`, `replace_car` | The question for the player and the label of the new car. Both are required. |
+| `cost` | Credits, 0 to 100,000,000. Defaults to 0. |
+| `paint` | The new car's paint number, from 0. |
+| `title`, `working_message` | An image from `[images]` and a help line for the workshop scene. |
+| `done_message` | A notice once the car is ready. |
+
+The script never changes the game itself. The game checks the car and the credits, asks the player, and plays the oil change's
+scene with the new car. It takes the credits, replaces the car and saves in one step. The old car is gone from the garage,
+with its parts and mileage. See [Racing Modification](../examples/mods/racing_modification).
 
 ## Runtime limits
 
